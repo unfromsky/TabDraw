@@ -1,10 +1,12 @@
 package com.tabdraw.native_client
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.InputFilter
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
@@ -13,24 +15,36 @@ import android.view.WindowManager
 import android.widget.*
 
 /**
- * SettingsOverlayView — 深紫色系科技感設定面板（精緻緊湊卡片版）
- * 寬度限定為 360dp，置於右上角，不遮擋核心手繪畫布區域
+ * SettingsOverlayView — 深紫色系科技感設定面板（內建 ScrollView + Wi-Fi 6位配對碼輸入）
  */
 class SettingsOverlayView(
     private val activity: Activity,
-    private val transmitter: UdpTransmitter
+    private val transmitter: UdpTransmitter,
+    private val canvasView: StylusCanvasView,
+    private val hotspotConnector: HotspotDirectConnector,
+    private val onRequestHotspotToggle: () -> Unit,
+    private val onSettingsReset: () -> Unit = {}
 ) : LinearLayout(activity) {
 
     companion object {
         const val PREFS_NAME = "tabdraw_settings"
         const val KEY_AUTO_SLEEP = "pref_auto_sleep"
+        const val KEY_LOCAL_STROKE = "pref_local_stroke"
     }
 
+    private val pinInput: EditText
+    private val hotspotSsidInput: EditText
+    private val hotspotPassInput: EditText
+    private val btnHotspotDirect: Button
     private val ipInput: EditText
     private val portInput: EditText
     private val statusIndicator: TextView
     private val autoSleepCheckBox: CheckBox
-    private val bodyLayout: LinearLayout
+    private val localStrokeCheckBox: CheckBox
+    private val btnModeWifi: Button
+    private val btnModeUsb: Button
+    private val panelContainer: ScrollView
+    private var activeResetDialog: AlertDialog? = null
 
     var onPanelVisibilityChanged: ((Boolean) -> Unit)? = null
 
@@ -40,28 +54,37 @@ class SettingsOverlayView(
         elevation = 25f
 
         val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        // 預設是開 (true)：允許平板跟隨系統自動休眠
         val initialAutoSleep = prefs.getBoolean(KEY_AUTO_SLEEP, true)
+        val initialLocalStroke = prefs.getBoolean(KEY_LOCAL_STROKE, true)
         applyScreenLockPolicy(initialAutoSleep)
+        canvasView.showLocalStroke = initialLocalStroke
 
-        // ── 面板主體卡片（寬度鎖定 360dp，精緻適中） ────────────────
-        val panelWidth = dp(360)
-        bodyLayout = LinearLayout(activity).apply {
-            orientation = VERTICAL
+        val panelWidth = dp(370)
+        panelContainer = ScrollView(activity).apply {
             visibility = View.GONE
+            isVerticalScrollBarEnabled = true
+            isFillViewport = false
             layoutParams = LayoutParams(panelWidth, LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.END
             }
-            setPadding(dp(18), dp(16), dp(18), dp(18))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F5100B1E")) // 96% 深紫黑背景
+                setColor(Color.parseColor("#F5100B1E"))
                 cornerRadius = dp(16).toFloat()
-                setStroke(dp(1.5f), Color.parseColor("#7C3AED")) // 亮霓虹紫邊框
+                setStroke(dp(1.5f), Color.parseColor("#7C3AED"))
             }
         }
 
+        val bodyLayout = LinearLayout(activity).apply {
+            orientation = VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(dp(18), dp(14), dp(18), dp(16))
+        }
+
         val titleView = TextView(activity).apply {
-            text = "⚙ TABDRAW SETTINGS"
+            text = "⚙ TABDRAW SETTINGS (V2)"
             setTextColor(Color.parseColor("#FAF5FF"))
             textSize = 13f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -70,56 +93,173 @@ class SettingsOverlayView(
 
         statusIndicator = TextView(activity).apply {
             text = getStatusDescription()
-            setTextColor(Color.parseColor("#38BDF8")) // 科技天青色
-            textSize = 10.5f
+            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 10f
             typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
 
-        // ── 螢幕自動鎖定（休眠）開關 ────────────────────────────────
-        val screenLockSection = LinearLayout(activity).apply {
-            orientation = VERTICAL
-            setPadding(0, dp(2), 0, dp(8))
+        val modeLabel = TextView(activity).apply {
+            text = "傳輸連線模式 (有序 TCP_NODELAY)"
+            setTextColor(Color.parseColor("#C084FC"))
+            textSize = 10.5f
+            setPadding(dp(2), dp(2), dp(2), dp(4))
+        }
+
+        val modeRow = LinearLayout(activity).apply {
+            orientation = HORIZONTAL
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        }
+
+        btnModeWifi = Button(activity).apply {
+            text = "🌐 Wi-Fi TCP"
+            textSize = 11.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(4) }
+            setOnClickListener {
+                transmitter.setTransportMode(UdpTransmitter.TransportMode.WIFI_TCP)
+                refreshModeButtons()
+                Toast.makeText(context, "已切換為 Wi-Fi 有序 TCP 模式", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnModeUsb = Button(activity).apply {
+            text = "🔌 USB 直連"
+            textSize = 11.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = LayoutParams(0, dp(38), 1f).apply { leftMargin = dp(4) }
+            setOnClickListener {
+                if (hotspotConnector.isActiveOrConnecting) {
+                    hotspotConnector.disconnect()
+                }
+                transmitter.setTransportMode(UdpTransmitter.TransportMode.USB_TCP)
+                refreshModeButtons()
+                Toast.makeText(context, "已切換為 USB 有線直連模式", Toast.LENGTH_SHORT).show()
+            }
+        }
+        modeRow.addView(btnModeWifi)
+        modeRow.addView(btnModeUsb)
+        refreshModeButtons()
+
+        localStrokeCheckBox = CheckBox(activity).apply {
+            text = "顯示平板本地筆跡 (關閉可降至最低負荷)"
+            isChecked = initialLocalStroke
+            setTextColor(Color.parseColor("#E9D5FF"))
+            textSize = 11f
+            setOnCheckedChangeListener { _, isChecked ->
+                prefs.edit().putBoolean(KEY_LOCAL_STROKE, isChecked).apply()
+                canvasView.showLocalStroke = isChecked
+            }
         }
 
         autoSleepCheckBox = CheckBox(activity).apply {
             text = "允許平板自動鎖定螢幕 (休眠)"
             isChecked = initialAutoSleep
             setTextColor(Color.parseColor("#E9D5FF"))
-            textSize = 11.5f
-            typeface = Typeface.create(Typeface.DEFAULT, FontStyleBold())
+            textSize = 11f
             setOnCheckedChangeListener { _, isChecked ->
                 prefs.edit().putBoolean(KEY_AUTO_SLEEP, isChecked).apply()
                 applyScreenLockPolicy(isChecked)
-                val tip = if (isChecked) "已啟用：平板將隨系統定時休眠" else "已關閉：保持螢幕常亮不休眠"
+                val tip = if (isChecked) "已啟用：隨系統定時休眠" else "已關閉：繪圖期間保持螢幕常亮"
                 Toast.makeText(context, tip, Toast.LENGTH_SHORT).show()
             }
         }
 
-        val autoSleepSubText = TextView(activity).apply {
-            text = "• 開：跟隨系統定時鎖屏\n• 關：繪圖期間保持螢幕常亮"
-            setTextColor(Color.parseColor("#9CA3AF"))
-            textSize = 9.5f
-            setPadding(dp(28), 0, 0, 0)
-        }
-
-        screenLockSection.addView(autoSleepCheckBox)
-        screenLockSection.addView(autoSleepSubText)
-
-        // ── 分隔線 ────────────────────────────────────────────────
         val divider = View(activity).apply {
             setBackgroundColor(Color.parseColor("#2E1B4E"))
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(1)).apply {
-                setMargins(0, dp(4), 0, dp(8))
+                setMargins(0, dp(6), 0, dp(6))
             }
         }
 
-        // ── IP 輸入區 ─────────────────────────────────────────────
+        // ── Wi-Fi 6 位數配對碼 ──────────────────────────────────────
+        val pinLabel = TextView(activity).apply {
+            text = "🔒 WI-FI 配對碼 (請輸入電腦控制台上的 6 位數字)"
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 10f
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+
+        pinInput = EditText(activity).apply {
+            setText(transmitter.pairingPin)
+            setTextColor(Color.parseColor("#FEF08A"))
+            setHintTextColor(Color.parseColor("#6B7280"))
+            hint = "例如 482915"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(6))
+            textSize = 14f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#251B42"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#D97706"))
+            }
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+        }
+
+        // ── 5G 直連熱點設定（可由電腦自動同步） ───────────────────────
+        val hotspotLabel = TextView(activity).apply {
+            text = "📶 5G 熱點直連（已連過電腦會自動同步，免手動輸入）"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 10f
+            setPadding(dp(2), dp(8), dp(2), dp(2))
+        }
+
+        hotspotSsidInput = EditText(activity).apply {
+            setText(transmitter.hotspotSsid)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B7280"))
+            hint = "5G 熱點名稱 (SSID)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            textSize = 12f
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#162A36"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#0D9488"))
+            }
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+        }
+
+        hotspotPassInput = EditText(activity).apply {
+            setText(transmitter.hotspotPassphrase)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B7280"))
+            hint = "5G 熱點密碼 (Passphrase)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            textSize = 12f
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(5)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#162A36"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#0D9488"))
+            }
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+        }
+
+        btnHotspotDirect = Button(activity).apply {
+            text = "📶 一鍵彈窗連 5G 熱點"
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener {
+                handleHotspotDirectClick()
+            }
+        }
+        refreshHotspotState()
+
         val ipLabel = TextView(activity).apply {
-            text = "TARGET IP (電腦主機位址)"
+            text = "TARGET IP (Wi-Fi 電腦位址，可自動探索)"
             setTextColor(Color.parseColor("#C084FC"))
-            textSize = 10.5f
-            setPadding(dp(2), dp(2), dp(2), dp(3))
+            textSize = 10f
+            setPadding(dp(2), dp(6), dp(2), dp(2))
         }
 
         ipInput = EditText(activity).apply {
@@ -128,60 +268,54 @@ class SettingsOverlayView(
             setHintTextColor(Color.parseColor("#6B7280"))
             hint = "192.168.x.x"
             inputType = InputType.TYPE_CLASS_PHONE
-            textSize = 13f
+            textSize = 12.5f
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#251B42"))
                 cornerRadius = dp(8).toFloat()
                 setStroke(dp(1), Color.parseColor("#581C87"))
             }
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
 
-        // ── Port 輸入區 ───────────────────────────────────────────
         val portLabel = TextView(activity).apply {
-            text = "UDP PORT"
+            text = "TCP PORT (預設 9999)"
             setTextColor(Color.parseColor("#C084FC"))
-            textSize = 10.5f
-            setPadding(dp(2), dp(8), dp(2), dp(3))
+            textSize = 10f
+            setPadding(dp(2), dp(6), dp(2), dp(2))
         }
 
         portInput = EditText(activity).apply {
             setText(transmitter.targetPort.toString())
             setTextColor(Color.WHITE)
             inputType = InputType.TYPE_CLASS_NUMBER
-            textSize = 13f
+            textSize = 12.5f
             layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#251B42"))
                 cornerRadius = dp(8).toFloat()
                 setStroke(dp(1), Color.parseColor("#581C87"))
             }
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
 
-        // ── 套用連線按鈕 ──────────────────────────────────────────
         val applyBtn = Button(activity).apply {
-            text = "✦ APPLY CONNECT (套用連線)"
+            text = "✦ APPLY CONNECT (套用並重連)"
             setTextColor(Color.WHITE)
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#7C3AED")) // 科技亮紫
+                setColor(Color.parseColor("#7C3AED"))
                 cornerRadius = dp(8).toFloat()
             }
-            setPadding(dp(16), dp(9), dp(16), dp(9))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
             setOnClickListener { applySettings() }
         }
 
-        val applyBtnParams = LayoutParams(
-            LayoutParams.MATCH_PARENT,
-            LayoutParams.WRAP_CONTENT
-        ).apply {
-            topMargin = dp(12)
+        val applyBtnParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(10)
         }
 
-        // ── 收合關閉面板按鈕 ──────────────────────────────────────
         val closeBtn = Button(activity).apply {
             text = "✕ 收合面板 (Close)"
             setTextColor(Color.parseColor("#C084FC"))
@@ -191,83 +325,238 @@ class SettingsOverlayView(
                 cornerRadius = dp(8).toFloat()
                 setStroke(dp(1), Color.parseColor("#4C1D95"))
             }
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(14), dp(7), dp(14), dp(7))
             setOnClickListener { togglePanel(false) }
         }
 
-        val closeBtnParams = LayoutParams(
-            LayoutParams.MATCH_PARENT,
-            LayoutParams.WRAP_CONTENT
-        ).apply {
+        val closeBtnParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(6)
         }
 
-        // 組裝 body
+        val resetAllBtn = Button(activity).apply {
+            text = "🗑 重置所有設定（恢復首次空白狀態）"
+            setTextColor(Color.parseColor("#FCA5A5"))
+            textSize = 10.5f
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2A1215"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#991B1B"))
+            }
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { confirmResetAllSettings() }
+        }
+
+        val resetBtnParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        }
+
         bodyLayout.addView(titleView)
         bodyLayout.addView(statusIndicator)
-        bodyLayout.addView(screenLockSection)
+        bodyLayout.addView(modeLabel)
+        bodyLayout.addView(modeRow)
+        bodyLayout.addView(localStrokeCheckBox)
+        bodyLayout.addView(autoSleepCheckBox)
         bodyLayout.addView(divider)
+        bodyLayout.addView(pinLabel)
+        bodyLayout.addView(pinInput)
+        bodyLayout.addView(hotspotLabel)
+        bodyLayout.addView(hotspotSsidInput)
+        bodyLayout.addView(hotspotPassInput)
+        bodyLayout.addView(btnHotspotDirect)
         bodyLayout.addView(ipLabel)
         bodyLayout.addView(ipInput)
         bodyLayout.addView(portLabel)
         bodyLayout.addView(portInput)
         bodyLayout.addView(applyBtn, applyBtnParams)
         bodyLayout.addView(closeBtn, closeBtnParams)
+        bodyLayout.addView(resetAllBtn, resetBtnParams)
 
-        addView(bodyLayout)
+        panelContainer.addView(bodyLayout)
+        addView(panelContainer)
+    }
+
+    fun refreshModeButtons() {
+        val isUsb = (transmitter.transportMode == UdpTransmitter.TransportMode.USB_TCP)
+        btnModeWifi.setTextColor(if (!isUsb) Color.WHITE else Color.parseColor("#9CA3AF"))
+        btnModeWifi.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (!isUsb) "#7C3AED" else "#1E1535"))
+            cornerRadius = dp(8).toFloat()
+            setStroke(dp(1), Color.parseColor(if (!isUsb) "#C084FC" else "#4C1D95"))
+        }
+
+        btnModeUsb.setTextColor(if (isUsb) Color.WHITE else Color.parseColor("#9CA3AF"))
+        btnModeUsb.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (isUsb) "#059669" else "#1E1535"))
+            cornerRadius = dp(8).toFloat()
+            setStroke(dp(1), Color.parseColor(if (isUsb) "#34D399" else "#4C1D95"))
+        }
+        statusIndicator.text = getStatusDescription()
     }
 
     private fun applyScreenLockPolicy(allowAutoSleep: Boolean) {
         activity.runOnUiThread {
             if (allowAutoSleep) {
-                // 允許自動休眠（清除保持常亮 Flag）
                 activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             } else {
-                // 關閉自動休眠（保持螢幕常亮）
                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         }
     }
 
+    fun refreshHotspotFields() {
+        if (!hotspotSsidInput.hasFocus() && hotspotSsidInput.text.toString() != transmitter.hotspotSsid) {
+            hotspotSsidInput.setText(transmitter.hotspotSsid)
+        }
+        if (!hotspotPassInput.hasFocus() && hotspotPassInput.text.toString() != transmitter.hotspotPassphrase) {
+            hotspotPassInput.setText(transmitter.hotspotPassphrase)
+        }
+        if (!pinInput.hasFocus() && pinInput.text.toString() != transmitter.pairingPin) {
+            pinInput.setText(transmitter.pairingPin)
+        }
+        refreshHotspotState()
+    }
+
+    fun refreshHotspotState() {
+        val st = hotspotConnector.state
+        when (st) {
+            HotspotDirectConnector.State.CONNECTED -> {
+                btnHotspotDirect.text = "⏹ 斷開 5G 熱點（恢復家裡 Wi-Fi）"
+                btnHotspotDirect.background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#991B1B"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.parseColor("#F87171"))
+                }
+            }
+            HotspotDirectConnector.State.CONNECTING -> {
+                btnHotspotDirect.text = "📶 等待系統彈窗確認中（點此取消）"
+                btnHotspotDirect.background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#92400E"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.parseColor("#F59E0B"))
+                }
+            }
+            else -> {
+                val ssidHint = transmitter.hotspotSsid.takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""
+                btnHotspotDirect.text = "📶 一鍵切換 5G 熱點直連$ssidHint"
+                btnHotspotDirect.background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#047857"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.parseColor("#34D399"))
+                }
+            }
+        }
+    }
+
+    private fun handleHotspotDirectClick() {
+        saveHotspotInputs()
+        val pin = pinInput.text.toString().trim()
+        if (pin.length == 6 && pin != transmitter.pairingPin) {
+            // 只儲存配對碼，絕不提前 reconnectNow() 斷開現有 TCP，確保遠端 START_HOTSPOT_5G 指令能順利送出
+            transmitter.savePinOnly(pin)
+        }
+        onRequestHotspotToggle()
+    }
+
+    private fun saveHotspotInputs() {
+        val ssid = hotspotSsidInput.text.toString().trim()
+        val pass = hotspotPassInput.text.toString()
+        transmitter.updateHotspotConfig(ssid, pass, transmitter.hotspotIp)
+    }
+
+    fun dismissDialogs() {
+        try { activeResetDialog?.dismiss() } catch (_: Exception) {}
+        activeResetDialog = null
+    }
+
+    private fun confirmResetAllSettings() {
+        dismissDialogs()
+        activeResetDialog = AlertDialog.Builder(activity)
+            .setTitle("重置所有 TabDraw 設定？")
+            .setMessage("這將清除已儲存的 5G 熱點名稱/密碼、首次設定紀錄、配對碼與 IP，讓平板恢復成全新首次啟動狀態。")
+            .setPositiveButton("確定重置") { _, _ ->
+                hotspotConnector.disconnect()
+                val settingsPrefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                settingsPrefs.edit().clear().apply()
+                localStrokeCheckBox.isChecked = true
+                autoSleepCheckBox.isChecked = true
+                canvasView.showLocalStroke = true
+                applyScreenLockPolicy(true)
+                transmitter.resetAllConfig()
+                hotspotSsidInput.clearFocus()
+                hotspotPassInput.clearFocus()
+                pinInput.clearFocus()
+                ipInput.clearFocus()
+                portInput.clearFocus()
+                hotspotSsidInput.setText("")
+                hotspotPassInput.setText("")
+                pinInput.setText("")
+                ipInput.setText(transmitter.targetIp)
+                portInput.setText(transmitter.targetPort.toString())
+                refreshModeButtons()
+                refreshHotspotState()
+                onSettingsReset()
+                Toast.makeText(context, "✓ 已清除所有設定，恢復成全新首次狀態", Toast.LENGTH_LONG).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     fun togglePanel(forceVisible: Boolean? = null) {
-        val willBeVisible = forceVisible ?: (bodyLayout.visibility != View.VISIBLE)
+        val willBeVisible = forceVisible ?: (panelContainer.visibility != View.VISIBLE)
         if (willBeVisible) {
-            bodyLayout.visibility = View.VISIBLE
-            statusIndicator.text = getStatusDescription()
+            panelContainer.visibility = View.VISIBLE
+            refreshModeButtons()
+            refreshHotspotFields()
             ipInput.setText(transmitter.targetIp)
             portInput.setText(transmitter.targetPort.toString())
         } else {
-            bodyLayout.visibility = View.GONE
+            panelContainer.visibility = View.GONE
         }
         onPanelVisibilityChanged?.invoke(willBeVisible)
     }
 
     val isPanelOpen: Boolean
-        get() = bodyLayout.visibility == View.VISIBLE
+        get() = panelContainer.visibility == View.VISIBLE
 
     fun refreshStatus() {
-        if (bodyLayout.visibility == View.VISIBLE) {
+        if (panelContainer.visibility == View.VISIBLE) {
             statusIndicator.text = getStatusDescription()
         }
     }
 
     private fun getStatusDescription(): String {
-        return if (transmitter.isConnected) {
-            "⚡ 已連線主機\nHOST: ${transmitter.targetIp}:${transmitter.targetPort}\nMONITOR: ${transmitter.hostWidth}x${transmitter.hostHeight}"
-        } else {
-            "● 搜尋主機中 (待命狀態)\nHOST: ${transmitter.targetIp}:${transmitter.targetPort}"
+        val modeTag = if (transmitter.transportMode == UdpTransmitter.TransportMode.USB_TCP) "USB TCP" else "Wi-Fi TCP"
+        val sent = transmitter.sentCount.get()
+        val drop = transmitter.droppedCount.get()
+        val fail = transmitter.failedCount.get()
+        val stateLine = when {
+            transmitter.isConnected -> "⚡ [$modeTag] 已連線 · ${transmitter.hostWidth}x${transmitter.hostHeight}"
+            transmitter.transportMode == UdpTransmitter.TransportMode.WIFI_TCP &&
+                transmitter.authStatus == UdpTransmitter.AuthStatus.AUTH_FAILED ->
+                "🔒 [$modeTag] 需輸入正確 6 位配對碼"
+            else -> "● [$modeTag] 等待連線中..."
         }
+        return "$stateLine\n送出: $sent | 佇列淘汰: $drop | 失敗: $fail"
     }
 
     private fun applySettings() {
-        val ip   = ipInput.text.toString().trim()
+        saveHotspotInputs()
+        val ip   = ipInput.text.toString().trim().ifEmpty { transmitter.targetIp }
         val port = portInput.text.toString().trim().toIntOrNull() ?: UdpTransmitter.DEFAULT_PORT
-        if (ip.isNotEmpty()) {
-            transmitter.updateTarget(ip, port)
-            transmitter.autoDiscovered = false
-            statusIndicator.text = getStatusDescription()
-            Toast.makeText(context, "✓ Linked to $ip:$port", Toast.LENGTH_SHORT).show()
-            togglePanel(false) // 套用後自動收合
+        val pin  = pinInput.text.toString().trim()
+        transmitter.updateConnectionConfig(ip, port, pin)
+        transmitter.autoDiscovered = false
+        statusIndicator.text = getStatusDescription()
+        val msg = if (transmitter.transportMode == UdpTransmitter.TransportMode.USB_TCP) {
+            "✓ 正在重連 USB 127.0.0.1:$port"
+        } else if (pin.length != 6) {
+            "⚠ 請輸入電腦端顯示的 6 位數字配對碼"
+        } else {
+            "✓ 正在以配對碼連線 $ip:$port"
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        if (transmitter.transportMode == UdpTransmitter.TransportMode.USB_TCP || pin.length == 6) {
+            togglePanel(false)
         }
     }
 
@@ -275,8 +564,6 @@ class SettingsOverlayView(
         super.onTouchEvent(event)
         return true
     }
-
-    private fun FontStyleBold(): Int = Typeface.BOLD
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density + 0.5f).toInt()

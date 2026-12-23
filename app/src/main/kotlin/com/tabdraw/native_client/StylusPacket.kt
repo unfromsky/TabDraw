@@ -4,92 +4,94 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * StylusPacket — 極簡固定長度二進位封包定義
+ * StylusPacket — V2 固定長度二進位封包 (28 Bytes, Big-Endian)
  *
- * 封包格式（共 20 Bytes）：
- * ┌────────┬──────────┬──────┬──────┬──────────┬──────────┬──────────┬──────────┐
- * │ Header │ Seq(2B)  │ Flag │  X   │    Y     │ Pressure │   Tilt   │ Checksum │
- * │  2B    │          │  1B  │  4B  │    4B    │    4B    │    4B    │    1B    │
- * └────────┴──────────┴──────┴──────┴──────────┴──────────┴──────────┴──────────┘
- *   Total: 2 + 1 + 4 + 4 + 4 + 4 + 1 = 20 Bytes
+ * V2 封包格式（共 28 Bytes，標頭 0xAB 0xCE）：
+ * ┌────────┬──────────┬──────┬──────────┬──────────────┬──────┬──────┬──────────┬──────────┬──────────┐
+ * │ Header │ Seq(2B)  │ Flag │ StrokeId │ SampleTimeMs │  X   │  Y   │ Pressure │   Tilt   │ Checksum │
+ * │  2B    │  uint16  │  1B  │  uint16  │    uint32    │  4B  │  4B  │    4B    │    4B    │    1B    │
+ * └────────┴──────────┴──────┴──────────┴──────────────┴──────┴──────┴──────────┴──────────┴──────────┘
+ *   Total: 2 + 2 + 1 + 2 + 4 + 4 + 4 + 4 + 4 + 1 = 28 Bytes
  *
  * Flag 定義：
- *   0x00 = Hover (Air)
- *   0x01 = Down  (Touch Begin)
- *   0x02 = Move  (Touch Continue)
- *   0x03 = Up    (Touch End)
- *
- * Header: 0xAB 0xCD（魔術字節，接收端用於同步對齊）
- * Checksum: 所有欄位 XOR
+ *   0x00 = Hover      (Air)
+ *   0x01 = Down       (Touch Begin)
+ *   0x02 = Move       (Touch Continue)
+ *   0x03 = Up         (Touch End)
+ *   0x04 = Hover Exit (Leave Range)
  */
 data class StylusPacket(
-    val flag: Byte,       // 0=Hover, 1=Down, 2=Move, 3=Up
+    val flag: Byte,
     val x: Float,
     val y: Float,
     val pressure: Float,
-    val tilt: Float
+    val tilt: Float,
+    val strokeId: Short = 0,
+    val sampleTimeMs: Int = 0
 ) {
     companion object {
-        const val PACKET_SIZE = 22
-        const val HEADER_BYTE_0: Byte = 0xAB.toByte()
-        const val HEADER_BYTE_1: Byte = 0xCD.toByte()
+        const val PACKET_SIZE_V1 = 22
+        const val PACKET_SIZE    = 28
+        const val HEADER_BYTE_0:    Byte = 0xAB.toByte()
+        const val HEADER_BYTE_1_V1: Byte = 0xCD.toByte()
+        const val HEADER_BYTE_1_V2: Byte = 0xCE.toByte()
 
-        // Flag 常數
-        const val FLAG_HOVER: Byte = 0x00
-        const val FLAG_DOWN:  Byte = 0x01
-        const val FLAG_MOVE:  Byte = 0x02
-        const val FLAG_UP:    Byte = 0x03
+        const val FLAG_HOVER:      Byte = 0x00
+        const val FLAG_DOWN:       Byte = 0x01
+        const val FLAG_MOVE:       Byte = 0x02
+        const val FLAG_UP:         Byte = 0x03
+        const val FLAG_HOVER_EXIT: Byte = 0x04
 
         private var seqCounter: Short = 0
 
-        /**
-         * 從 ByteArray 解析封包（接收端用）
-         */
+        fun resetSeq() {
+            synchronized(StylusPacket) {
+                seqCounter = 0
+            }
+        }
+
         fun fromBytes(data: ByteArray): StylusPacket? {
-            if (data.size < PACKET_SIZE) return null
-            if (data[0] != HEADER_BYTE_0 || data[1] != HEADER_BYTE_1) return null
+            if (data.size < PACKET_SIZE_V1 || data[0] != HEADER_BYTE_0) return null
+            val isV2 = (data.size >= PACKET_SIZE && data[1] == HEADER_BYTE_1_V2)
+            val len = if (isV2) PACKET_SIZE else if (data[1] == HEADER_BYTE_1_V1) PACKET_SIZE_V1 else return null
 
-            val buf = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN)
-            buf.getShort() // header
-            buf.getShort()  // seq（保留供日後亂序修復，暫時跳過）
-            val flag   = buf.get()
-            val x      = buf.getFloat()
-            val y      = buf.getFloat()
-            val pressure = buf.getFloat()
-            val tilt   = buf.getFloat()
-            val chk    = buf.get()
-
-            // 驗證 checksum
             var xorVal: Byte = 0
-            for (i in 0 until PACKET_SIZE - 1) xorVal = (xorVal.toInt() xor data[i].toInt()).toByte()
-            if (xorVal != chk) return null
+            for (i in 0 until len - 1) xorVal = (xorVal.toInt() xor data[i].toInt()).toByte()
+            if (xorVal != data[len - 1]) return null
 
-            return StylusPacket(flag, x, y, pressure, tilt)
+            val buf = ByteBuffer.wrap(data, 0, len).order(ByteOrder.BIG_ENDIAN)
+            buf.getShort() // header
+            buf.getShort() // seq
+            val flag = buf.get()
+            val strokeId = if (isV2) buf.getShort() else 0
+            val sampleMs = if (isV2) buf.getInt() else 0
+            val x = buf.getFloat()
+            val y = buf.getFloat()
+            val pressure = buf.getFloat()
+            val tilt = buf.getFloat()
+            return StylusPacket(flag, x, y, pressure, tilt, strokeId, sampleMs)
         }
     }
 
-    /**
-     * 序列化為 ByteArray，供 UDP 直接傳送
-     * Little-Endian / Big-Endian 均已透過常數定義，預設 BIG_ENDIAN
-     */
     fun toBytes(): ByteArray {
         val seq = synchronized(StylusPacket) { seqCounter++ }
         val buf = ByteBuffer.allocate(PACKET_SIZE).order(ByteOrder.BIG_ENDIAN)
         buf.put(HEADER_BYTE_0)
-        buf.put(HEADER_BYTE_1)
+        buf.put(HEADER_BYTE_1_V2)
         buf.putShort(seq)
         buf.put(flag)
+        buf.putShort(strokeId)
+        buf.putInt(sampleTimeMs)
         buf.putFloat(x)
         buf.putFloat(y)
         buf.putFloat(pressure)
         buf.putFloat(tilt)
 
-        // Checksum：前 19 Bytes XOR
         val arr = buf.array()
         var xorVal: Byte = 0
         for (i in 0 until PACKET_SIZE - 1) xorVal = (xorVal.toInt() xor arr[i].toInt()).toByte()
         buf.put(xorVal)
 
-        return buf.array()
+        return arr
     }
 }
